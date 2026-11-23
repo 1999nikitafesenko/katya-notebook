@@ -179,6 +179,11 @@ h2{font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;
 #edbar.add > [data-eb="color"],#edbar.add > [data-eb="done"],#edbar.add > [data-eb="del"]{opacity:.3}
 #edbar .pal{position:absolute;left:0;right:0;bottom:100%;display:flex;flex-wrap:wrap;gap:10px;padding:10px 14px;background:var(--surface);border-top:1px solid var(--line)}
 #edbar .pal button{width:30px;height:30px;border-radius:50%;border:0;background:var(--c);padding:0}
+.log-row{display:grid;grid-template-columns:auto 1fr;column-gap:10px;padding:9px 14px;font-size:14px}
+.log-row > span{color:var(--muted);font-size:13px;grid-row:span 2}
+.log-row small{color:var(--muted);font-size:12px}
+.log-row.err b{color:var(--out)}
+.log-row.in b{color:var(--accent)}
 .pill-btn{border:0;border-radius:999px;background:var(--accent);color:var(--accent-ink);font-weight:600;padding:9px 16px;font-size:15px}
 
 /* appearance picker */
@@ -566,6 +571,19 @@ function loadFirebase(){
   return fbReady;
 }
 const clean=o=>JSON.parse(JSON.stringify(o));
+/* journal: what changed, on which device, and whether it reached the cloud */
+const DEVICE=(()=>{try{let d=localStorage.getItem(LS_KEY+':dev');if(!d){const u=navigator.userAgent;
+  d=(/iPhone/.test(u)?'iPhone':/iPad/.test(u)?'iPad':/Android/.test(u)?(/Mobile/.test(u)?'Android':'Планшет'):'Компьютер')+'-'+Math.random().toString(36).slice(2,5);localStorage.setItem(LS_KEY+':dev',d)}return d}catch(e){return 'устройство'}})();
+function logEvent(msg,st){
+  const e={t:Date.now(),dev:DEVICE,msg,st:st||'local'};
+  try{const a=JSON.parse(localStorage.getItem(LS_KEY+':log')||'[]');a.unshift(e);localStorage.setItem(LS_KEY+':log',JSON.stringify(a.slice(0,300)))}catch(_){}
+  return e;
+}
+function logMark(e,st){
+  try{const a=JSON.parse(localStorage.getItem(LS_KEY+':log')||'[]');const x=a.find(y=>y.t===e.t&&y.msg===e.msg);if(x){x.st=st;localStorage.setItem(LS_KEY+':log',JSON.stringify(a))}}catch(_){}
+  // the shared copy lets either device read what the other one did
+  if(st==='ok'&&Back.cloud)Back.db.collection('log').doc(e.t+'-'+e.dev).set({...e,st}).catch(()=>{});
+}
 const Back={
   db:null, queue:{},
   async init(){
@@ -592,7 +610,7 @@ const Back={
   },
   async connect(){
     if(!(await loadFirebase())){addEventListener('online',()=>this.connect(),{once:true});return}
-    firebase.auth().onAuthStateChanged(u=>{S.user=u?u.email:null;if(u&&!this.cloud)this.startCloud(u);render()});
+    firebase.auth().onAuthStateChanged(u=>{if(((u&&u.email)||null)!==(S.user||null))logEvent(u?'Вход: '+u.email:'Выход из аккаунта','sys');S.user=u?u.email:null;if(u&&!this.cloud)this.startCloud(u);render()});
   },
   async startCloud(user){
     const fs=firebase.firestore(),base='users/'+user.uid;
@@ -605,6 +623,10 @@ const Back={
     try{localStorage.setItem(LS_KEY+':synced','1')}catch(e){}
     let t;const mirror=()=>{clearTimeout(t);t=setTimeout(()=>this.saveLocal(),800)};
     for(const col of SYNC_COLS)db.collection(col).onSnapshot(snap=>{
+      if(col==='clients'&&!snap.metadata.hasPendingWrites)snap.docChanges().forEach(ch=>{
+        const was=S.data.clients[ch.doc.id],now=ch.doc.data();
+        if(ch.type==='modified'&&was&&+was.sessions!==+now.sessions&&!pending[ch.doc.id])logEvent(`${now.name}: ${+was.sessions||0} → ${+now.sessions||0}`,'in');
+      });
       const m={};snap.docs.forEach(d=>{m[d.id]={...d.data(),id:d.id}});S.data[col]=m;render();mirror();
     },e=>toast('Синхронизация: нет доступа ('+(e.code||'ошибка')+')'));
     db.doc('settings/budget').onSnapshot(x=>{S.data.budget=x.exists?x.data():null;render();mirror()},()=>{});
@@ -633,12 +655,20 @@ const Back={
       try{localStorage.setItem(LS_KEY,body);return}catch(e){const old=snapKeys().pop();if(!old)break;try{localStorage.removeItem(old)}catch(_){}}
     }
     try{localStorage.setItem(LS_KEY,body)}catch(e){toast('Не удалось сохранить на телефоне. Сохраните резервную копию.')}},
-  write(path,fn){
+  write(path,fn,entry){
     // Firestore orders writes itself and applies them to its offline cache at once, so no queue in the cloud
-    if(this.cloud){Promise.resolve().then(fn).catch(e=>toast(e&&e.code==='permission-denied'?'Синхронизация: нет доступа, войдите заново':'Не сохранилось в облако'));return}
+    if(this.cloud){Promise.resolve().then(fn).then(()=>entry&&logMark(entry,'ok')).catch(e=>{entry&&logMark(entry,'err');logEvent('Ошибка записи в облако: '+(e&&e.code||e),'err');toast(e&&e.code==='permission-denied'?'Синхронизация: нет доступа, войдите заново':'Не сохранилось в облако')});return}
     this.queue[path]=(this.queue[path]||Promise.resolve()).then(fn).catch(e=>{
       toast(e&&e.code==='invalid_argument'?'Нет прав на изменение. Попросите доступ «Редактор».':'Не сохранилось, проверьте интернет.');
     });
+  },
+  // change only some fields: never sends stale copies of the other fields
+  patch(col,id,fields,msg){
+    const old=S.data[col][id];if(!old)return;
+    S.data[col]={...S.data[col],[id]:{...old,...fields,id}};render();
+    const e=msg&&logEvent(msg,this.cloud?'wait':'local');
+    if(this.db)this.write(col+'/'+id,()=>this.db.doc(col+'/'+id).set(clean(fields),{merge:true}),e);
+    else this.saveLocal();
   },
   put(col,id,obj){
     const body={...obj};delete body.id;
@@ -1050,7 +1080,7 @@ function changeClient(id,newVal,kind,silent){
   if(kind==='dec')p.fields.lastMinusAt=Date.now();
   if(kind==='undo')p.fields.lastMinusAt=silent.lastMinusAt;
   p.delta+=newVal-prev.sessions;
-  clearTimeout(p.t);p.t=setTimeout(()=>flushClient(id),800);
+  clearTimeout(p.t);p.t=setTimeout(()=>flushClient(id),400);
   S.confirm=null;render();
   if(kind!=='undo'){
     const d=newVal-prev.sessions;
@@ -1061,8 +1091,11 @@ function flushClient(id){
   const p=pending[id];delete pending[id];
   const c=S.data.clients[id];if(!p||!c)return;
   const history=p.delta?[{at:p.fields.updatedAt,d:p.delta,v:p.fields.sessions},...(c.history||[])].slice(0,50):(c.history||[]);
-  Back.put('clients',id,{...c,...p.fields,history});
+  Back.patch('clients',id,{...p.fields,history},`${c.name}: ${(+c.sessions||0)} → ${p.fields.sessions}`);
 }
+const flushAll=()=>{for(const id of Object.keys(pending)){clearTimeout(pending[id].t);flushClient(id)}};
+document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')flushAll()});
+addEventListener('pagehide',flushAll);
 function decClient(id,force){
   const c=clientView(S.data.clients[id]);
   if(!force&&isToday(c.lastMinusAt)){S.confirm=id;render();return}
@@ -1146,7 +1179,7 @@ function openClient(id,startView){
     const arm=(el,txt)=>{if(el.classList.contains('armed'))return true;el.classList.add('armed');el.textContent=txt;return false};
     draw();
     // the client memo saves itself a moment after typing stops
-    let memoT;const saveMemo=v=>{const c=S.data.clients[id];if(c&&c.memo!==v)Back.put('clients',id,{...c,memo:v})};
+    let memoT;const saveMemo=v=>{const c=S.data.clients[id];if(c&&c.memo!==v)Back.patch('clients',id,{memo:v})};
     panel.oninput=e=>{if(e.target.id==='i-text')raw=e.target.value;
       if(e.target.id==='cn-memo'){clearTimeout(memoT);const v=e.target.value;memoT=setTimeout(()=>saveMemo(v),600)}};
     panel.addEventListener('focusout',e=>{if(e.target.id==='cn-memo'&&e.target.dataset.cid===id){clearTimeout(memoT);saveMemo(e.target.value)}});
@@ -1193,7 +1226,7 @@ function openClient(id,startView){
           imp=null;raw='';view='log';draw();toast('Добавлено тренировок: '+n);break;
         }
         case 'rename':{const name=panel.querySelector('#e-name').value.trim();
-          if(name&&name!==c.name)Back.put('clients',id,{...c,name});toast('Сохранено');draw();break}
+          if(name&&name!==c.name)Back.patch('clients',id,{name},'Переименован клиент: '+c.name+' → '+name);toast('Сохранено');draw();break}
         case 'cdel':{
           if(!arm(b,'Нажмите ещё раз, чтобы удалить'))return;
           const copy={...c};Back.del('clients',id);closeSheet();
@@ -1873,7 +1906,7 @@ function openSkin(){
       <details class="howto" style="margin-top:4px"><summary>Сменить пароль</summary>
         <label class="field" style="margin-top:10px"><input id="sy-newpass" type="password" autocomplete="new-password" placeholder="Новый пароль (от 6 символов)"></label>
         <button class="primary" id="sy-chpass" style="width:100%">Сохранить новый пароль</button></details>
-      <div class="actions" style="margin-top:8px"><button class="neutral" id="sy-out">Выйти из аккаунта</button></div>`
+      <div class="actions" style="margin-top:8px"><button class="neutral" id="sy-log">Журнал изменений</button><button class="neutral" id="sy-out">Выйти из аккаунта</button></div>`
     :`<h2 style="margin-top:0">Синхронизация</h2>
       <p class="hint" style="margin:0 4px 8px">Один аккаунт на телефоне и планшете, и данные везде одинаковые. Без интернета всё сохраняется и отправится, когда сеть появится.</p>
       <label class="field"><input id="sy-mail" type="email" autocomplete="username" placeholder="Почта"></label>
@@ -1939,6 +1972,7 @@ function openSkin(){
           const m={'auth/invalid-credential':'Неверная почта или пароль','auth/wrong-password':'Неверный пароль','auth/user-not-found':'Такого аккаунта нет. Нажмите «Создать аккаунт»','auth/email-already-in-use':'Такой аккаунт уже есть. Нажмите «Войти»','auth/weak-password':'Пароль слишком короткий','auth/invalid-email':'Почта написана с ошибкой','auth/network-request-failed':'Нет интернета'};
           toast(m[err.code]||('Не получилось: '+(err.code||err.message)))});
         return}
+      if(e.target.id==='sy-log'){closeSheet();openLog();return}
       if(e.target.id==='sy-forgot'){
         const mail=panel.querySelector('#sy-mail').value.trim();
         if(!mail){toast('Впишите почту, на неё придёт ссылка');panel.querySelector('#sy-mail').focus();return}
@@ -2008,6 +2042,32 @@ async function saveBackup(){
     const a=document.createElement('a');a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();
     setTimeout(()=>URL.revokeObjectURL(url),4000);done();
   }catch(e){toast('Не получилось сохранить файл')}
+}
+
+/* ---------- journal ---------- */
+function openLog(){
+  const icon={ok:'✓ отправлено',wait:'⏳ ждёт сети',err:'⚠ ошибка',in:'↓ с другого устройства',local:'на устройстве',sys:'•'};
+  const draw=(cloudLogs)=>{
+    let mine=[];try{mine=JSON.parse(localStorage.getItem(LS_KEY+':log')||'[]')}catch(e){}
+    const seen=new Set(mine.map(e=>e.t+'|'+e.dev));
+    const all=[...mine,...(cloudLogs||[]).filter(e=>!seen.has(e.t+'|'+e.dev))].sort((a,b)=>b.t-a.t).slice(0,250);
+    const f=ts=>{const d=new Date(ts);return pad(d.getDate())+'.'+pad(d.getMonth()+1)+' '+hm(d)};
+    return `<div class="dhead"><h3>Журнал изменений</h3><button class="dclose" data-act="close" aria-label="Закрыть">×</button></div>
+      <p class="hint" style="margin:0 4px 10px">Это устройство: <b>${esc(DEVICE)}</b>. Если что-то пропало, скопируйте журнал и пришлите разработчику.</p>
+      <div class="row2" style="margin-bottom:10px"><button class="neutral" id="lg-copy">Скопировать журнал</button><span></span></div>
+      ${all.length?`<div class="group">${all.map(e=>`<div class="log-row ${e.st}"><span class="num">${f(e.t)}</span><b>${esc(e.msg)}</b><small>${esc(e.dev)} · ${icon[e.st]||e.st}</small></div>`).join('')}</div>`:'<div class="empty">Пока пусто</div>'}`;
+  };
+  openSheet('<div id="lg"></div>',panel=>{
+    panel.classList.add('full');const box=panel.querySelector('#lg');let cloudLogs=[];
+    const paint=()=>{box.innerHTML=draw(cloudLogs)};paint();
+    if(Back.cloud)Back.db.collection('log').orderBy('t','desc').limit(200).get().then(q=>{cloudLogs=q.docs.map(d=>d.data());paint()}).catch(()=>{});
+    panel.onclick=e=>{
+      if(e.target.id==='lg-copy'){
+        const text=box.innerText;
+        (navigator.clipboard?navigator.clipboard.writeText(text):Promise.reject()).then(()=>toast('Журнал скопирован, вставьте его в сообщение')).catch(()=>toast('Не удалось скопировать'));
+      }
+    };
+  });
 }
 
 /* ---------- keyboard toolbar ---------- */
