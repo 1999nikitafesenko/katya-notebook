@@ -202,8 +202,10 @@ h2{font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;
 .log-row.err b{color:var(--out)}
 .log-row.in b{color:var(--accent)}
 .summary{position:relative}
-.egg-heart{position:absolute;top:10px;right:14px;font-size:13px;line-height:1;color:var(--muted);opacity:.28;cursor:pointer;padding:4px}
-.egg-heart.inline{position:static;padding:0 2px;font-size:11px}
+/* iPhone only reports taps on elements that look tappable */
+[data-egg]{cursor:pointer;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none}
+.egg-heart{position:absolute;top:8px;right:12px;font-size:16px;line-height:1;color:var(--accent);opacity:.45;cursor:pointer;padding:6px}
+.egg-heart.inline{position:static;padding:0 2px;font-size:12px}
 .egg{position:fixed;inset:0;z-index:90;pointer-events:none;display:grid;place-items:center;overflow:hidden;transition:opacity .8s}
 .egg.out{opacity:0}
 .egg-card{display:grid;justify-items:center;gap:6px;background:var(--surface);color:var(--ink);border-radius:22px;padding:20px 26px;box-shadow:0 10px 40px rgba(0,0,0,.18);animation:egg-pop .5s cubic-bezier(.2,1.4,.4,1)}
