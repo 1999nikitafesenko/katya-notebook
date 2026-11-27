@@ -184,6 +184,15 @@ h2{font-size:13px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;
 .log-row small{color:var(--muted);font-size:12px}
 .log-row.err b{color:var(--out)}
 .log-row.in b{color:var(--accent)}
+.egg{position:fixed;inset:0;z-index:90;pointer-events:none;display:grid;place-items:center;overflow:hidden;transition:opacity .8s}
+.egg.out{opacity:0}
+.egg-card{display:grid;justify-items:center;gap:6px;background:var(--surface);color:var(--ink);border-radius:22px;padding:20px 26px;box-shadow:0 10px 40px rgba(0,0,0,.18);animation:egg-pop .5s cubic-bezier(.2,1.4,.4,1)}
+.egg-card b{font-family:var(--display);font-size:24px;font-weight:600;text-align:center}
+.egg-card span{font-size:28px}
+.egg i{position:absolute;bottom:-40px;font-style:normal;animation:egg-up 3.4s ease-in forwards;opacity:0}
+@keyframes egg-pop{from{transform:scale(.6);opacity:0}to{transform:none;opacity:1}}
+@keyframes egg-up{0%{transform:translateY(0) rotate(0);opacity:0}10%{opacity:1}100%{transform:translateY(-110vh) rotate(25deg);opacity:.2}}
+@media (prefers-reduced-motion:reduce){.egg i{display:none}.egg-card{animation:none}}
 .pill-btn{border:0;border-radius:999px;background:var(--accent);color:var(--accent-ink);font-weight:600;padding:9px 16px;font-size:15px}
 
 /* appearance picker */
@@ -796,7 +805,7 @@ function viewMoney(){
   for(const t of list)if(t.type==='out'){const a=+t.amount||0;spent[t.cat||'_']=(spent[t.cat||'_']||0)+a}
   const cats=getCats(),{alloc}=getAlloc(key),mTax=monthTax(prev),tax=taxDue(),C=collected(key);
   const mi=k=>+k.slice(5)-1;
-  let h=`<div class="top"><h1>Деньги</h1><div class="month">
+  let h=`<div class="top"><h1 data-egg="💸">Деньги</h1><div class="month">
     <button class="icon-btn" data-act="m-prev" aria-label="Прошлый месяц">‹</button><span>${monthName(prev)}</span>
     <button class="icon-btn" data-act="m-next" aria-label="Следующий месяц" ${isNext?'disabled':''}>›</button></div></div>
   <section class="summary"><div class="label">Бюджет на ${MONTHS[mi(key)].toLowerCase()}</div>
@@ -1047,7 +1056,7 @@ const isToday=ts=>ts&&ymd(new Date(ts))===today();
 
 function viewClients(){
   const list=Object.values(S.data.clients).map(clientView).sort((a,b)=>a.name.localeCompare(b.name,'ru'));
-  let h=`<div class="top"><h1>Тренировки</h1><button class="pill-btn" data-act="client-new">+ Клиент</button></div>
+  let h=`<div class="top"><h1 data-egg="💪">Тренировки</h1><button class="pill-btn" data-act="client-new">+ Клиент</button></div>
   <button class="link-btn" data-act="bulk-import" style="margin:-6px 0 8px 4px">Импорт тренировок из Заметок iPhone</button>`;
   if(!list.length) return h+`<div class="empty"><b>Клиентов пока нет</b>Добавьте клиента и сколько у него оплачено тренировок. Потом списывайте одной кнопкой «−».</div>`;
   if(list.length>6) h+=`<input class="search" id="c-search" type="search" placeholder="Найти клиента" autocomplete="off">`;
@@ -1281,7 +1290,7 @@ const noteSub=n=>{const ls=(n.text||'').split('\n').filter(l=>l.trim());return l
 function noteDate(ts){const d=new Date(ts);if(ymd(d)===today())return hm(d);const y=new Date();y.setDate(y.getDate()-1);if(ymd(d)===ymd(y))return 'вчера';return pad(d.getDate())+'.'+pad(d.getMonth()+1)+'.'+String(d.getFullYear()).slice(2)}
 function viewNotes(){
   const list=Object.values(S.data.notes).sort((a,b)=>(b.updatedAt||0)-(a.updatedAt||0));
-  let h=`<div class="top"><h1>Заметки</h1><button class="pill-btn" data-act="note-new">+ Заметка</button></div>`;
+  let h=`<div class="top"><h1 data-egg="📝">Заметки</h1><button class="pill-btn" data-act="note-new">+ Заметка</button></div>`;
   if(!list.length)return h+`<div class="empty"><b>Заметок пока нет</b>Нажмите «+ Заметка». Первая строка станет заголовком.</div>`;
   if(list.length>5)h+=`<input class="search" id="n-search" type="search" placeholder="Поиск" autocomplete="off">`;
   return h+`<div class="group" id="n-list">${list.map(n=>`<button class="note-row" data-act="note-edit" data-id="${esc(n.id)}" data-text="${esc((n.text||'').toLowerCase())}">
@@ -1530,7 +1539,7 @@ function monthView(){
   const first=new Date(y,m-1,1),start=new Date(first);start.setDate(1-wdMon(first));
   const cells=(wdMon(first)+new Date(y,m,0).getDate())>35?42:35;
   let h=`<section class="cal"><div class="head"><button class="icon-btn" data-act="c-prev" aria-label="Прошлый месяц">‹</button>
-    <b>${monthName(key)}</b>${S.selDay!==td||key!==td.slice(0,7)?'<button class="link-btn" data-act="go-today">Сегодня</button>':''}
+    <b data-egg="📅">${monthName(key)}</b>${S.selDay!==td||key!==td.slice(0,7)?'<button class="link-btn" data-act="go-today">Сегодня</button>':''}
     <button class="icon-btn" data-act="c-next" aria-label="Следующий месяц">›</button></div><div class="grid">
     ${WD_SHORT.map((w,i)=>`<div class="wd ${i>4?'we':''}">${w}</div>`).join('')}`;
   for(let i=0;i<cells;i++){
@@ -1589,7 +1598,7 @@ function weekView(){
       <button class="pday-more" data-act="pday-down" aria-label="Листать ниже">⌄</button></div>`;
   };
   return `<section class="cal week-head"><div class="head" style="margin:0"><button class="icon-btn" data-act="w-prev" aria-label="Прошлая неделя">‹</button>
-    <span class="wk-title"><b>${MONTHS[mid.getMonth()]} ${mid.getFullYear()}</b><small>Неделя ${isoWeek(a)}</small></span>
+    <span class="wk-title"><b data-egg="📅">${MONTHS[mid.getMonth()]} ${mid.getFullYear()}</b><small>Неделя ${isoWeek(a)}</small></span>
     ${ws!==weekStartOf(td)?'<button class="link-btn" data-act="go-today">Сегодня</button>':''}<button class="icon-btn" data-act="w-next" aria-label="Следующая неделя">›</button></div></section>
     <div class="wk-grid"><div class="wk-col">${[0,1,2].map(card).join('')}</div><div class="wk-col">${[3,4,5,6].map(card).join('')}<button class="wk-copy" data-act="week-copy" data-ws="${ws}">Повторить неделю</button></div></div>`;
 }
@@ -2069,6 +2078,18 @@ function openLog(){
     };
   });
 }
+
+/* ---------- a small secret: five quick taps on a page title ---------- */
+let eggTaps=[];
+document.addEventListener('click',e=>{
+  const t=e.target.closest('[data-egg]');if(!t)return;
+  const now=Date.now();eggTaps=eggTaps.filter(x=>now-x<2000);eggTaps.push(now);
+  if(eggTaps.length<5)return;eggTaps=[];
+  const box=document.createElement('div');box.className='egg';
+  box.innerHTML=`<div class="egg-card"><span>${t.dataset.egg}</span><b>Никита любит Катюшку</b><span>❤️</span></div>`+
+    Array.from({length:22},(_,i)=>`<i style="left:${Math.random()*100}%;animation-delay:${(Math.random()*1.6).toFixed(2)}s;font-size:${18+Math.random()*22|0}px">${['❤️','💕','💗','💖'][i%4]}</i>`).join('');
+  document.body.appendChild(box);setTimeout(()=>box.classList.add('out'),3800);setTimeout(()=>box.remove(),4600);
+},true);
 
 /* ---------- keyboard toolbar ---------- */
 (function(){
