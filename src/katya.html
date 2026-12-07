@@ -607,6 +607,16 @@ function overlayOutbox(col,m){
 /* journal: what changed, on which device, and whether it reached the cloud */
 const DEVICE=(()=>{try{let d=localStorage.getItem(LS_KEY+':dev');if(!d){const u=navigator.userAgent;
   d=(/iPhone/.test(u)?'iPhone':/iPad/.test(u)?'iPad':/Android/.test(u)?(/Mobile/.test(u)?'Android':'Планшет'):'Компьютер')+'-'+Math.random().toString(36).slice(2,5);localStorage.setItem(LS_KEY+':dev',d)}return d}catch(e){return 'устройство'}})();
+// standard Google/Firebase (gRPC) error codes, plus two of the app's own for the phone itself
+const ERR_CODES={
+  UNAVAILABLE:'нет связи с сервером',DEADLINE_EXCEEDED:'сервер не ответил вовремя',PERMISSION_DENIED:'нет доступа (вход в аккаунт)',
+  UNAUTHENTICATED:'не выполнен вход',RESOURCE_EXHAUSTED:'превышен лимит запросов',INTERNAL:'внутренняя ошибка сервера',
+  ABORTED:'запись прервана',INVALID_ARGUMENT:'неправильные данные',NOT_FOUND:'запись не найдена',FAILED_PRECONDITION:'база не готова',
+  CANCELLED:'отменено',UNKNOWN:'неизвестная ошибка',
+  STORAGE_FULL:'память приложения на телефоне заполнена',OFFLINE_START:'нет сети при запуске синхронизации'
+};
+const errCode=e=>{const c=String(e&&e.code||e||'unknown').replace(/^[a-z]+\//,'').replace(/-/g,'_').toUpperCase();return ERR_CODES[c]?c:'UNKNOWN'};
+const logErr=(code,where,st)=>logEvent(`[${code}] ${ERR_CODES[code]||''}${where?' · '+where:''}`,st||'err');
 function logEvent(msg,st){
   const e={t:Date.now(),dev:DEVICE,msg,st:st||'local'};
   try{const a=JSON.parse(localStorage.getItem(LS_KEY+':log')||'[]');a.unshift(e);localStorage.setItem(LS_KEY+':log',JSON.stringify(a.slice(0,300)))}catch(_){}
@@ -649,7 +659,7 @@ const Back={
     const fs=firebase.firestore(),base='users/'+user.uid;
     const db={collection:c=>fs.collection(base+'/'+c),doc:p=>fs.doc(base+'/'+p)};
     let meta;
-    try{meta=await db.doc('settings/meta').get()}catch(e){toast('Синхронизация начнётся, когда появится интернет');addEventListener('online',()=>{if(!this.cloud)this.startCloud(user)},{once:true});return}
+    try{meta=await db.doc('settings/meta').get()}catch(e){logErr('OFFLINE_START','','wait');toast('Синхронизация начнётся, когда появится интернет');addEventListener('online',()=>{if(!this.cloud)this.startCloud(user)},{once:true});return}
     this.db=db;this.cloud=true;S.mode='cloud';
     if(!meta.exists){await this.uploadAll();db.doc('settings/meta').set({createdAt:Date.now(),from:navigator.userAgent.slice(0,80)})}
     else{try{if(!localStorage.getItem(LS_KEY+':synced'))localStorage.setItem(SNAP+'before-sync',JSON.stringify({savedAt:Date.now(),data:S.data}))}catch(e){}}
@@ -691,7 +701,7 @@ const Back={
     for(let tries=0;tries<8;tries++){
       try{localStorage.setItem(LS_KEY,body);return}catch(e){const old=snapKeys().pop();if(!old)break;try{localStorage.removeItem(old)}catch(_){}}
     }
-    try{localStorage.setItem(LS_KEY,body)}catch(e){toast('Не удалось сохранить на телефоне. Сохраните резервную копию.')}},
+    try{localStorage.setItem(LS_KEY,body)}catch(e){logErr('STORAGE_FULL');toast('Не удалось сохранить на телефоне. Сохраните резервную копию.')}},
   // one cloud write, described so it can be queued and replayed
   send(path,k,d,entry){
     const ref=this.db.doc(path);
@@ -720,11 +730,11 @@ const Back={
         if(n<2&&/unavailable|aborted|deadline|resource-exhausted|internal/.test(code)){setTimeout(()=>run(n+1),1500*(n+1));return}
         if(op&&code!=='permission-denied'){
           outboxAdd(op);this.applyOutbox();
-          logEvent('Нет связи с облаком ('+code+'), в очереди: '+path,'wait');
+          logErr(errCode(e),'в очереди: '+path,'wait');
           if(!this.warned){this.warned=1;toast('Нет связи с облаком. Всё сохранено на телефоне и отправится само');setTimeout(()=>this.warned=0,60000)}
           return}
-        entry&&logMark(entry,'err');logEvent('Ошибка записи в облако ('+path+'): '+code,'err');
-        toast(code==='permission-denied'?'Синхронизация: нет доступа, войдите заново':'Не сохранилось в облако ('+code+')');
+        entry&&logMark(entry,'err');logErr(errCode(e),path);
+        toast(code==='permission-denied'?'Синхронизация: нет доступа, войдите заново [PERMISSION_DENIED]':'Не сохранилось в облако ['+errCode(e)+']');
       });
       run(0);return}
     this.queue[path]=(this.queue[path]||Promise.resolve()).then(fn).catch(e=>{
