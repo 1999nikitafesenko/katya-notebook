@@ -596,12 +596,31 @@ function loadFirebase(){
   if(!fbReady)fbReady=(async()=>{
     for(const m of ['app','auth','firestore'])await loadScript(`vendor/firebase-${m}-compat.js`);
     firebase.initializeApp(FB_CONFIG);
+    try{firebase.firestore().settings({experimentalForceLongPolling:true,merge:true})}catch(e){}
     try{await firebase.firestore().enablePersistence({synchronizeTabs:true})}catch(e){}
     return true;
   })().catch(()=>{fbReady=null;return false});
   return fbReady;
 }
 const clean=o=>JSON.parse(JSON.stringify(o));
+/* outbox: cloud writes that failed wait here and are re-sent, so a bad connection never undoes a change */
+const OUTBOX=LS_KEY+':outbox';
+const outboxGet=()=>{try{return JSON.parse(localStorage.getItem(OUTBOX)||'{}')}catch(e){return {}}};
+const outboxSet=o=>{try{localStorage.setItem(OUTBOX,JSON.stringify(o))}catch(e){}};
+function outboxAdd(op){
+  const o=outboxGet(),old=o[op.path];let n={k:op.k,d:op.d,t:Date.now()};
+  if(old&&op.k==='merge'&&old.k!=='del')n={k:old.k,d:{...old.d,...op.d},t:n.t};
+  o[op.path]=n;outboxSet(o);
+}
+// show queued changes on top of what the cloud sends back
+function overlayOutbox(col,m){
+  const o=outboxGet();
+  for(const [path,e] of Object.entries(o)){
+    const [c,id]=path.split('/');if(c!==col)continue;
+    if(e.k==='del')delete m[id];else if(e.k==='set')m[id]={...e.d,id};else m[id]={...(m[id]||{}),...e.d,id};
+  }
+  return m;
+}
 /* journal: what changed, on which device, and whether it reached the cloud */
 const DEVICE=(()=>{try{let d=localStorage.getItem(LS_KEY+':dev');if(!d){const u=navigator.userAgent;
   d=(/iPhone/.test(u)?'iPhone':/iPad/.test(u)?'iPad':/Android/.test(u)?(/Mobile/.test(u)?'Android':'Планшет'):'Компьютер')+'-'+Math.random().toString(36).slice(2,5);localStorage.setItem(LS_KEY+':dev',d)}return d}catch(e){return 'устройство'}})();
@@ -641,7 +660,7 @@ const Back={
   },
   async connect(){
     if(!(await loadFirebase())){addEventListener('online',()=>this.connect(),{once:true});return}
-    firebase.auth().onAuthStateChanged(u=>{if(((u&&u.email)||null)!==(S.user||null))logEvent(u?'Вход: '+u.email:'Выход из аккаунта','sys');S.user=u?u.email:null;if(u&&!this.cloud)this.startCloud(u);render()});
+    firebase.auth().onAuthStateChanged(u=>{{const was=(()=>{try{return localStorage.getItem(LS_KEY+':lastuser')}catch(_){return null}})(),now=(u&&u.email)||'';if(was!==null&&was!==now)logEvent(now?'Вход: '+now:'Выход из аккаунта','sys');try{localStorage.setItem(LS_KEY+':lastuser',now)}catch(_){}}S.user=u?u.email:null;if(u&&!this.cloud)this.startCloud(u);render()});
   },
   async startCloud(user){
     const fs=firebase.firestore(),base='users/'+user.uid;
@@ -658,11 +677,15 @@ const Back={
         const was=S.data.clients[ch.doc.id],now=ch.doc.data();
         if(ch.type==='modified'&&was&&+was.sessions!==+now.sessions&&!pending[ch.doc.id])logEvent(`${now.name}: ${+was.sessions||0} → ${+now.sessions||0}`,'in');
       });
-      const m={};snap.docs.forEach(d=>{m[d.id]={...d.data(),id:d.id}});S.data[col]=m;render();mirror();
+      const m={};snap.docs.forEach(d=>{m[d.id]={...d.data(),id:d.id}});S.data[col]=overlayOutbox(col,m);render();mirror();
     },e=>toast('Синхронизация: нет доступа ('+(e.code||'ошибка')+')'));
-    db.doc('settings/budget').onSnapshot(x=>{S.data.budget=x.exists?x.data():null;render();mirror()},()=>{});
-    db.doc('settings/flow').onSnapshot(x=>{S.data.flow=x.exists?x.data():null;render();mirror()},()=>{});
+    db.doc('settings/budget').onSnapshot(x=>{const e=outboxGet()['settings/budget'];S.data.budget=e?(e.k==='del'?null:e.d):x.exists?x.data():null;render();mirror()},()=>{});
+    db.doc('settings/flow').onSnapshot(x=>{const e=outboxGet()['settings/flow'];S.data.flow=e?(e.k==='del'?null:e.d):x.exists?x.data():null;render();mirror()},()=>{});
     render();
+    // keep trying to deliver queued changes
+    this.flushOutbox();addEventListener('online',()=>this.flushOutbox());
+    document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')this.flushOutbox()});
+    setInterval(()=>this.flushOutbox(),30000);
   },
   // push everything on this device to the cloud (first sign-in, restore from a copy)
   async uploadAll(){
@@ -686,13 +709,37 @@ const Back={
       try{localStorage.setItem(LS_KEY,body);return}catch(e){const old=snapKeys().pop();if(!old)break;try{localStorage.removeItem(old)}catch(_){}}
     }
     try{localStorage.setItem(LS_KEY,body)}catch(e){toast('Не удалось сохранить на телефоне. Сохраните резервную копию.')}},
-  write(path,fn,entry){
+  // one cloud write, described so it can be queued and replayed
+  send(path,k,d,entry){
+    const ref=this.db.doc(path);
+    this.write(path,()=>k==='del'?ref.delete():k==='merge'?ref.set(d,{merge:true}):ref.set(d),entry,{path,k,d});
+  },
+  applyOutbox(){
+    for(const col of SYNC_COLS)S.data[col]=overlayOutbox(col,{...S.data[col]});
+    const o=outboxGet();for(const k of ['budget','flow']){const e=o['settings/'+k];if(e)S.data[k]=e.k==='del'?null:e.k==='set'?e.d:{...(S.data[k]||{}),...e.d}}
+    render();this.saveLocal();
+  },
+  async flushOutbox(){
+    if(!this.cloud||this.flushing)return;const o=outboxGet(),paths=Object.keys(o);if(!paths.length)return;
+    this.flushing=1;let sent=0;
+    for(const path of paths){const e=o[path],ref=this.db.doc(path);
+      try{await (e.k==='del'?ref.delete():e.k==='merge'?ref.set(e.d,{merge:true}):ref.set(e.d));
+        const now=outboxGet();if(now[path]&&now[path].t===e.t){delete now[path];outboxSet(now)}sent++}
+      catch(err){break}}
+    this.flushing=0;if(sent)logEvent('Досланы изменения из очереди: '+sent,'ok');
+  },
+  write(path,fn,entry,op){
     // Firestore orders writes itself and applies them to its offline cache at once, so no queue in the cloud
     if(this.cloud){
-      // brief network hiccups are retried before the user is told anything
+      // brief network hiccups are retried; if the cloud still cannot be reached the change waits in the outbox
       const run=n=>Promise.resolve().then(fn).then(()=>entry&&logMark(entry,'ok')).catch(e=>{
         const code=e&&e.code||String(e);
         if(n<2&&/unavailable|aborted|deadline|resource-exhausted|internal/.test(code)){setTimeout(()=>run(n+1),1500*(n+1));return}
+        if(op&&code!=='permission-denied'){
+          outboxAdd(op);this.applyOutbox();
+          logEvent('Нет связи с облаком ('+code+'), в очереди: '+path,'wait');
+          if(!this.warned){this.warned=1;toast('Нет связи с облаком. Всё сохранено на телефоне и отправится само');setTimeout(()=>this.warned=0,60000)}
+          return}
         entry&&logMark(entry,'err');logEvent('Ошибка записи в облако ('+path+'): '+code,'err');
         toast(code==='permission-denied'?'Синхронизация: нет доступа, войдите заново':'Не сохранилось в облако ('+code+')');
       });
@@ -706,24 +753,24 @@ const Back={
     const old=S.data[col][id];if(!old)return;
     S.data[col]={...S.data[col],[id]:{...old,...fields,id}};render();
     const e=msg&&logEvent(msg,this.cloud?'wait':'local');
-    if(this.db)this.write(col+'/'+id,()=>this.db.doc(col+'/'+id).set(clean(fields),{merge:true}),e);
+    if(this.db)this.cloud?this.send(col+'/'+id,'merge',clean(fields),e):this.write(col+'/'+id,()=>this.db.doc(col+'/'+id).set(clean(fields),{merge:true}),e);
     else this.saveLocal();
   },
   put(col,id,obj){
     const body={...obj};delete body.id;
     S.data[col]={...S.data[col],[id]:{...body,id}};
     render();
-    if(this.db) this.write(col+'/'+id,()=>this.db.doc(col+'/'+id).set(clean(body)));
+    if(this.db) this.cloud?this.send(col+'/'+id,'set',clean(body)):this.write(col+'/'+id,()=>this.db.doc(col+'/'+id).set(clean(body)));
     else this.saveLocal();
   },
   putMany(col,items){
     const m={...S.data[col]};for(const [id,obj] of items)m[id]={...obj,id};S.data[col]=m;render();
-    if(this.db) for(const [id,obj] of items) this.write('bulk:'+col,()=>this.db.doc(col+'/'+id).set(clean(obj)));
+    if(this.db) for(const [id,obj] of items) this.cloud?this.send(col+'/'+id,'set',clean(obj)):this.write('bulk:'+col,()=>this.db.doc(col+'/'+id).set(clean(obj)));
     else this.saveLocal();
   },
   del(col,id){
     const m={...S.data[col]};delete m[id];S.data[col]=m;render();
-    if(this.db) this.write(col+'/'+id,()=>this.db.doc(col+'/'+id).delete());
+    if(this.db) this.cloud?this.send(col+'/'+id,'del'):this.write(col+'/'+id,()=>this.db.doc(col+'/'+id).delete());
     else this.saveLocal();
   },
   // delete every record; in the shared store this clears it for everyone who opens the app
@@ -737,12 +784,12 @@ const Back={
   },
   putFlow(f){
     S.data.flow=f;render(true);
-    if(this.db) this.write('settings/flow',()=>this.db.doc('settings/flow').set(clean(f)));
+    if(this.db) this.cloud?this.send('settings/flow','set',clean(f)):this.write('settings/flow',()=>this.db.doc('settings/flow').set(clean(f)));
     else this.saveLocal();
   },
   putBudget(b){
     S.data.budget=b;render();
-    if(this.db) this.write('settings/budget',()=>this.db.doc('settings/budget').set(clean(b)));
+    if(this.db) this.cloud?this.send('settings/budget','set',clean(b)):this.write('settings/budget',()=>this.db.doc('settings/budget').set(clean(b)));
     else this.saveLocal();
   }
 };
@@ -2085,7 +2132,7 @@ async function saveBackup(){
 
 /* ---------- journal ---------- */
 function openLog(){
-  const icon={ok:'✓ отправлено',wait:'⏳ ждёт сети',err:'⚠ ошибка',in:'↓ с другого устройства',local:'на устройстве',sys:'•'};
+  const icon={ok:'✓ отправлено',wait:'⏳ в очереди, отправится само',err:'⚠ ошибка',in:'↓ с другого устройства',local:'на устройстве',sys:'•'};
   const draw=(cloudLogs)=>{
     let mine=[];try{mine=JSON.parse(localStorage.getItem(LS_KEY+':log')||'[]')}catch(e){}
     const seen=new Set(mine.map(e=>e.t+'|'+e.dev));
