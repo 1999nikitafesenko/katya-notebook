@@ -688,7 +688,15 @@ const Back={
     try{localStorage.setItem(LS_KEY,body)}catch(e){toast('Не удалось сохранить на телефоне. Сохраните резервную копию.')}},
   write(path,fn,entry){
     // Firestore orders writes itself and applies them to its offline cache at once, so no queue in the cloud
-    if(this.cloud){Promise.resolve().then(fn).then(()=>entry&&logMark(entry,'ok')).catch(e=>{entry&&logMark(entry,'err');logEvent('Ошибка записи в облако: '+(e&&e.code||e),'err');toast(e&&e.code==='permission-denied'?'Синхронизация: нет доступа, войдите заново':'Не сохранилось в облако')});return}
+    if(this.cloud){
+      // brief network hiccups are retried before the user is told anything
+      const run=n=>Promise.resolve().then(fn).then(()=>entry&&logMark(entry,'ok')).catch(e=>{
+        const code=e&&e.code||String(e);
+        if(n<2&&/unavailable|aborted|deadline|resource-exhausted|internal/.test(code)){setTimeout(()=>run(n+1),1500*(n+1));return}
+        entry&&logMark(entry,'err');logEvent('Ошибка записи в облако ('+path+'): '+code,'err');
+        toast(code==='permission-denied'?'Синхронизация: нет доступа, войдите заново':'Не сохранилось в облако ('+code+')');
+      });
+      run(0);return}
     this.queue[path]=(this.queue[path]||Promise.resolve()).then(fn).catch(e=>{
       toast(e&&e.code==='invalid_argument'?'Нет прав на изменение. Попросите доступ «Редактор».':'Не сохранилось, проверьте интернет.');
     });
@@ -1336,7 +1344,7 @@ function openNoteEd(id){
     const grow=()=>{ta.style.height='auto';ta.style.height=Math.max(ta.scrollHeight,window.innerHeight*.6)+'px'};grow();
     if(!n)setTimeout(()=>ta.focus(),250);
     const hist=[ta.value];let ht;
-    panel.oninput=e=>{if(e.target===ta){grow();clearTimeout(t);t=setTimeout(save,600);clearTimeout(ht);ht=setTimeout(()=>{if(hist[hist.length-1]!==ta.value)hist.push(ta.value)},500)}};
+    panel.oninput=e=>{if(e.target===ta){grow();clearTimeout(t);t=setTimeout(save,1500);clearTimeout(ht);ht=setTimeout(()=>{if(hist[hist.length-1]!==ta.value)hist.push(ta.value)},500)}};
     panel.querySelector('#ne-undo').addEventListener('pointerdown',e=>{e.preventDefault();clearTimeout(ht);
       if(hist[hist.length-1]!==ta.value)hist.push(ta.value);
       if(hist.length<2){toast('Отменять нечего');return}hist.pop();ta.value=hist[hist.length-1];grow();save()});
